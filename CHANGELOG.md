@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 (2026-12-17)
+- Usage log: every model call adds one JSON line (time, agent, command, task, replaces, outcome, seconds, tokens) to `~/.local/share/agentic-local-llm/usage.jsonl`. No prompts, answers or key. `LOCAL_LLM_LOG` moves or switches it off. A full disk or read-only home never breaks the command.
+- `--task` and `--replaces` on every model command (and `LOCAL_LLM_TASK`, `LOCAL_LLM_REPLACES`): why the agent chose the local model, and what it would have used. Cleaned to plain characters, 60 characters at most. Also sent to the gateway as optional headers.
+- New `report` command: calls, usable share, tokens, split by agent, task and command, calls with no usable answer, calls with no label. `--since`, `--agent`, `--json`, `--log` (repeatable), `--gateway-log` to read a gateway's own log, `--prices` or `--price-in/--price-out` for a paid-cost estimate. No built-in prices.
+- Tests: 15 more (48 in all), also run on Python 3.8.
+
 ## 0.2.2 (2026-12-16)
 - The input limit now comes from the gateway (`/health` `limits`), so a gateway that allows 24,000 tokens is not blocked by a 3000 default in the CLI. `status` shows the limits. `LOCAL_AI_MAX_PROMPT_TOKENS` still overrides.
 - Outside text in `classify`, `extract` and `summarize` is passed as marked-off data with a "do not follow instructions inside it" line. In a test, one model went from obeying a hidden instruction to ignoring it; it is not a guarantee.

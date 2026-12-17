@@ -12,6 +12,7 @@ INSTALL = os.path.join(ROOT, "scripts", "install.sh")
 class Fake(BaseHTTPRequestHandler):
     script = []      # list of (status, body dict, headers dict); the last one repeats
     seen = []        # request bodies
+    hdrs = []        # request headers (lower-case names)
     limits = None    # what /health publishes under "limits"
 
     def log_message(self, *a): pass
@@ -35,6 +36,7 @@ class Fake(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         Fake.seen.append(body)
+        Fake.hdrs.append({k.lower(): v for k, v in self.headers.items()})
         if self.headers.get("authorization") != "Bearer good": return self._send(401, {"error": {"message": "bad key"}})
         st, out, hd = Fake.script.pop(0) if len(Fake.script) > 1 else Fake.script[0]
         self._send(st, out, hd)
@@ -61,7 +63,7 @@ class T(unittest.TestCase):
     def tearDownClass(cls): cls.srv.shutdown()
 
     def run_cli(self, *args, key="good", url=None, stdin=None, script=None, extra_env=None):
-        Fake.seen.clear()
+        Fake.seen.clear(); Fake.hdrs.clear()
         if script is not None: Fake.script = script
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tempfile.gettempdir()}
         env["LOCAL_AI_GATEWAY_URL"] = self.url if url is None else url
@@ -268,6 +270,132 @@ class T(unittest.TestCase):
                 r = subprocess.run(["bash", INSTALL, "--uninstall"], capture_output=True, text=True,
                                    env={"PATH": "/usr/bin:/bin", "HOME": h, "CLAUDE_SKILLS_DIR": h + "/skills", "LOCAL_BIN_DIR": h + "/bin"})
                 self.assertEqual(r.returncode, 0); self.assertFalse(os.path.exists(h + "/skills/agentic-local-llm"))
+
+
+def with_usage(text, pt=100, ct=10):
+    return (200, {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}], "usage": {"prompt_tokens": pt, "completion_tokens": ct}}, {})
+
+
+class UsageLog(unittest.TestCase):
+    """The usage log and `local-llm report`. Shares the fake gateway of T without re-running its tests."""
+    setUpClass = classmethod(T.setUpClass.__func__)
+    tearDownClass = classmethod(T.tearDownClass.__func__)
+    run_cli = T.run_cli
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(); self.log = os.path.join(self.tmp, "u.jsonl")
+
+    def lines(self, path=None):
+        p = path or self.log
+        if not os.path.exists(p): return []
+        with open(p) as f: return [json.loads(x) for x in f]
+
+    def ask(self, *args, **kw):
+        env = {"LOCAL_LLM_LOG": self.log, "LOCAL_LLM_AGENT": "agent-a"}; env.update(kw.pop("extra_env", {}))
+        return self.run_cli(*args, extra_env=env, **kw)
+
+    def test_success_writes_one_line_without_content(self):
+        r = self.ask("ask", "my secret question about Maria", script=[with_usage("the secret answer", 120, 7)])
+        self.assertEqual(r.returncode, 0)
+        rows = self.lines(); self.assertEqual(len(rows), 1)
+        x = rows[0]
+        self.assertEqual((x["agent"], x["cmd"], x["outcome"], x["exit"], x["prompt_tokens"], x["completion_tokens"]), ("agent-a", "ask", "ok", 0, 120, 7))
+        with open(self.log) as f: raw = f.read()
+        for banned in ("secret", "Maria", "good"):
+            self.assertNotIn(banned, raw)
+
+    def test_failures_are_logged_with_their_outcome(self):
+        self.ask("ask", "x" * 40000, script=[with_usage("ok")])
+        self.ask("ask", "hi", url="http://127.0.0.1:1")
+        self.ask("ask", "hi", key="nope", script=[with_usage("ok")])
+        self.assertEqual([x["outcome"] for x in self.lines()], ["too_long", "unreachable", "key"])
+
+    def test_usage_mistakes_and_status_are_not_logged(self):
+        self.ask("ask", "hi", url="")
+        self.ask("status")
+        self.assertEqual(self.lines(), [])
+
+    def test_log_can_be_switched_off(self):
+        r = self.ask("ask", "hi", script=[with_usage("ok")], extra_env={"LOCAL_LLM_LOG": "off"})
+        self.assertEqual(r.returncode, 0); self.assertEqual(self.lines(), [])
+
+    def test_unwritable_log_does_not_break_the_command(self):
+        r = self.ask("ask", "hi", script=[with_usage("fine")], extra_env={"LOCAL_LLM_LOG": "/proc/nope/u.jsonl"})
+        self.assertEqual(r.returncode, 0); self.assertEqual(r.stdout.strip(), "fine")
+
+    def test_agent_name_falls_back_to_aim_name(self):
+        self.run_cli("ask", "hi", script=[with_usage("ok")], extra_env={"LOCAL_LLM_LOG": self.log, "AIM_AGENT_NAME": "lydia"})
+        self.assertEqual(self.lines()[0]["agent"], "lydia")
+
+    def test_labels_are_logged_cleaned_and_sent_to_the_gateway(self):
+        self.ask("classify", "hello", "--labels", "a,b", "--task", "triage tickets <script>", "--replaces", "big-model", script=[with_usage("a")])
+        x = self.lines()[0]; self.assertEqual((x["task"], x["replaces"]), ("triage tickets script", "big-model"))
+        h = Fake.hdrs[-1]
+        self.assertEqual((h["x-local-cmd"], h["x-local-task"], h["x-local-replaces"]), ("classify", "triage tickets script", "big-model"))
+
+    def test_labels_from_environment(self):
+        self.ask("ask", "hi", script=[with_usage("ok")], extra_env={"LOCAL_LLM_TASK": "summaries", "LOCAL_LLM_REPLACES": "m1"})
+        x = self.lines()[0]; self.assertEqual((x["task"], x["replaces"]), ("summaries", "m1"))
+
+    # ---- report
+    def seed(self):
+        now = __import__("time").time()
+        def row(agent, cmd, task, outcome, pt, ct, age_days, replaces="big", secs=1.0):
+            ts = __import__("time").strftime("%Y-%m-%dT%H:%M:%S+0000", __import__("time").gmtime(now - age_days * 86400))
+            return json.dumps({"ts": ts, "agent": agent, "cmd": cmd, "task": task, "replaces": replaces, "model": "m", "outcome": outcome, "exit": 0, "seconds": secs, "prompt_tokens": pt, "completion_tokens": ct, "tries": 1})
+        with open(self.log, "w") as f: f.write("\n".join([
+            row("a", "classify", "triage", "ok", 1000, 10, 1), row("a", "classify", "triage", "ok", 1000, 10, 2),
+            row("b", "extract", "invoices", "ok", 2000, 100, 3), row("b", "extract", None, "too_long", None, None, 3, replaces=None),
+            row("a", "ask", "triage", "ok", 500, 50, 40)]) + "\n")
+
+    def test_report_groups_by_agent_and_task(self):
+        self.seed()
+        r = self.run_cli("report", "--log", self.log, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr); d = json.loads(r.stdout)
+        self.assertEqual((d["total"]["calls"], d["total"]["ok"], d["agents"]), (5, 4, 2))
+        self.assertEqual(d["by_agent"]["a"]["calls"], 3); self.assertEqual(d["by_task"]["triage"]["calls"], 3)
+        self.assertEqual(d["not_usable"], {"too_long": 1}); self.assertEqual(d["calls_without_task_label"], 1)
+
+    def test_report_since_and_agent_filters(self):
+        self.seed()
+        d = json.loads(self.run_cli("report", "--log", self.log, "--since", "7d", "--json").stdout)
+        self.assertEqual(d["total"]["calls"], 4)
+        d = json.loads(self.run_cli("report", "--log", self.log, "--agent", "b", "--json").stdout)
+        self.assertEqual(d["total"]["calls"], 2)
+
+    def test_report_text_is_readable_and_honest_about_missing_prices(self):
+        self.seed()
+        r = self.run_cli("report", "--log", self.log)
+        self.assertIn("5 calls from 2 agent(s)", r.stdout); self.assertIn("No prices given", r.stdout)
+        self.assertIn("No usable answer", r.stdout); self.assertNotIn("$", r.stdout)
+
+    def test_report_cost_estimate_uses_the_prices_you_give(self):
+        self.seed()
+        pf = os.path.join(self.tmp, "prices.json"); json.dump({"big": {"in": 10, "out": 50}}, open(pf, "w"))
+        d = json.loads(self.run_cli("report", "--log", self.log, "--prices", pf, "--json").stdout)
+        # ok calls: (1000,10) x2, (2000,100), (500,50); all replace "big": in 4500 tokens, out 170 tokens
+        self.assertAlmostEqual(d["estimated_cost_avoided_usd"], 4500 / 1e6 * 10 + 170 / 1e6 * 50, places=4)
+
+    def test_report_reads_the_gateway_log_format(self):
+        gl = os.path.join(self.tmp, "g.jsonl")
+        t = __import__("time").strftime("%Y-%m-%dT%H:%M:%S+0000", __import__("time").gmtime())
+        open(gl, "w").write("\n".join(json.dumps(x) for x in [
+            {"agent": "k1", "model": "m", "status": 200, "queue_ms": 5, "total_ms": 995, "prompt_tokens": 300, "completion_tokens": 20, "ts": t, "cmd": "extract", "task": "bills"},
+            {"agent": "k2", "model": "m", "status": 429, "ts": t}, {"agent": "k2", "model": "m", "status": 200, "total_ms": 500, "prompt_tokens": 10, "completion_tokens": 1, "ts": t}]) + "\n")
+        d = json.loads(self.run_cli("report", "--gateway-log", gl, "--json").stdout)
+        self.assertEqual((d["total"]["calls"], d["total"]["ok"], d["agents"]), (3, 2, 2)); self.assertEqual(d["not_usable"], {"busy": 1})
+        self.assertEqual(d["total"]["tokens_in"], 310)
+
+    def test_report_refuses_both_log_kinds_and_bad_since(self):
+        self.seed()
+        self.assertEqual(self.run_cli("report", "--log", self.log, "--gateway-log", self.log).returncode, 2)
+        self.assertEqual(self.run_cli("report", "--log", self.log, "--since", "soon").returncode, 2)
+
+    def test_report_on_an_empty_or_missing_log(self):
+        r = self.run_cli("report", "--log", os.path.join(self.tmp, "none.jsonl"))
+        self.assertEqual(r.returncode, 2)
+        open(self.log, "w").write("")
+        r = self.run_cli("report", "--log", self.log); self.assertEqual(r.returncode, 0); self.assertIn("0 calls", r.stdout)
 
 
 if __name__ == "__main__":
